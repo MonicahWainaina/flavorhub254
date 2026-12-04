@@ -8,6 +8,13 @@ import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 import { cookies } from "next/headers";
 import { randomUUID } from "crypto";
 
+// --- OpenAI setup ---
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
+
+const MODEL = "gpt-6-luna";
+
 // --- CORS setup ---
 const ALLOWED_ORIGINS = [
   "http://localhost:3000",
@@ -20,13 +27,19 @@ function withCORS(response, origin) {
   if (ALLOWED_ORIGINS.includes(origin)) {
     response.headers.set("Access-Control-Allow-Origin", origin);
   }
+
   response.headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
-  response.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  response.headers.set(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization"
+  );
+
   return response;
 }
 
 export async function OPTIONS(req) {
   const origin = req.headers.get("origin") || "";
+
   return withCORS(new NextResponse(null, { status: 204 }), origin);
 }
 // --- End CORS setup ---
@@ -62,6 +75,7 @@ const LIMITS = {
   free: 20,
   premium: 100,
 };
+
 const RATE_LIMIT_WINDOW = 24 * 60 * 60; // 24 hours
 
 const redis = new Redis({
@@ -78,7 +92,29 @@ function getClientIp(req) {
 }
 // --- End rate limiting setup ---
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// --- Conversation helper ---
+function getConversationMessages(messages, latestPrompt) {
+  if (Array.isArray(messages) && messages.length > 0) {
+    return messages
+      .filter(
+        (message) =>
+          ["user", "assistant"].includes(message.role) &&
+          typeof message.content === "string"
+      )
+      .map((message) => ({
+        role: message.role,
+        content: message.content,
+      }));
+  }
+
+  return [
+    {
+      role: "user",
+      content: latestPrompt,
+    },
+  ];
+}
+// --- End conversation helper ---
 
 export async function POST(req) {
   const origin = req.headers.get("origin") || "";
@@ -90,7 +126,9 @@ export async function POST(req) {
 
     // Determine user type and rate limit key
     let userType = "guest";
-    let key, ip, guestToken;
+    let key;
+    let ip;
+    let guestToken;
 
     if (uid) {
       userType = isPremium ? "premium" : "free";
@@ -98,32 +136,43 @@ export async function POST(req) {
     } else {
       // --- Guest session token logic (async cookies) ---
       const cookieStore = await cookies();
+
       guestToken = cookieStore.get("flavorhub_guest")?.value;
+
       if (!guestToken) {
         guestToken = randomUUID();
+
         setCookieHeader = `flavorhub_guest=${guestToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`;
       }
+
       ip = getClientIp(req);
-      key = `flavorbot:rate:guest:${guestToken}:${ip}`; // Combine cookie + IP
+
+      key = `flavorbot:rate:guest:${guestToken}:${ip}`;
       // --- End guest session token logic ---
     }
+
     const limit = LIMITS[userType];
 
     // Rate limiting logic
     const current = await redis.incr(key);
+
     if (current === 1) {
       await redis.expire(key, RATE_LIMIT_WINDOW);
     }
+
     if (current > limit) {
       await logFlavorbotEvent({
         userType,
         uid,
         promptType: "rate-limit",
-        prompt: prompt || (messages && messages[messages.length - 1]?.content) || "",
+        prompt:
+          prompt || (messages && messages[messages.length - 1]?.content) || "",
         blocked: true,
         ip: ip || null,
       });
+
       let errorMsg;
+
       if (userType === "guest") {
         errorMsg =
           "You’ve reached the daily limit for guests. Please log in or sign up for more access!";
@@ -134,13 +183,22 @@ export async function POST(req) {
         errorMsg =
           "You’ve reached your daily premium limit. Please try again tomorrow!";
       }
-      const res = withCORS(NextResponse.json({ error: errorMsg }, { status: 429 }), origin);
-      if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+      const res = withCORS(
+        NextResponse.json({ error: errorMsg }, { status: 429 }),
+        origin
+      );
+
+      if (setCookieHeader) {
+        res.headers.set("Set-Cookie", setCookieHeader);
+      }
+
       return res;
     }
 
-    // Get the latest user prompt (for logging/classification)
-    const latestPrompt = prompt || (messages && messages[messages.length - 1]?.content) || "";
+    // Get the latest user prompt
+    const latestPrompt =
+      prompt || (messages && messages[messages.length - 1]?.content) || "";
 
     // Handle greetings/intros
     const greetings = [
@@ -152,7 +210,11 @@ export async function POST(req) {
       "help",
       "about you",
     ];
-    if (greetings.some((greet) => latestPrompt.trim().toLowerCase() === greet)) {
+
+    if (
+      typeof latestPrompt === "string" &&
+      greetings.includes(latestPrompt.trim().toLowerCase())
+    ) {
       await logFlavorbotEvent({
         userType,
         uid,
@@ -161,6 +223,7 @@ export async function POST(req) {
         blocked: false,
         ip: ip || null,
       });
+
       const res = withCORS(
         NextResponse.json({
           role: "assistant",
@@ -169,28 +232,34 @@ export async function POST(req) {
         }),
         origin
       );
-      if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+      if (setCookieHeader) {
+        res.headers.set("Set-Cookie", setCookieHeader);
+      }
+
       return res;
     }
 
-    // Step 1: Use OpenAI to classify if the prompt is food-related
-    const classification = await openai.chat.completions.create({
-      model: "gpt-3.5-turbo",
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a helpful assistant. Only answer 'yes' or 'no'. Answer 'yes' if the question is about food, cooking, recipes, nutrition, ingredients, or anything related to eating or preparing food. Otherwise, answer 'no'.",
-        },
-        {
-          role: "user",
-          content: `Is this about food, cooking, recipes, nutrition, or ingredients? "${latestPrompt}"`,
-        },
-      ],
-      max_tokens: 1,
+    // Prepare conversation history for the Responses API
+    const conversationMessages = getConversationMessages(
+      messages,
+      latestPrompt
+    );
+
+    // Step 1: Classify whether the prompt is food-related
+    const classification = await openai.responses.create({
+      model: MODEL,
+      instructions:
+        "You are a food-topic classifier. Only output 'yes' or 'no'. Answer 'yes' if the question is about food, cooking, recipes, nutrition, ingredients, or anything related to eating or preparing food. Otherwise, answer 'no'. Do not explain your answer.",
+      input: `Is this about food, cooking, recipes, nutrition, or ingredients? "${latestPrompt}"`,
+      max_output_tokens: 20,
     });
-    const isFoodRelated =
-      classification.choices[0].message.content.trim().toLowerCase() === "yes";
+
+    const classificationText = (classification.output_text || "")
+      .trim()
+      .toLowerCase();
+
+    const isFoodRelated = classificationText.startsWith("yes");
 
     if (!isFoodRelated) {
       await logFlavorbotEvent({
@@ -201,6 +270,7 @@ export async function POST(req) {
         blocked: true,
         ip: ip || null,
       });
+
       const res = withCORS(
         NextResponse.json({
           role: "assistant",
@@ -209,52 +279,49 @@ export async function POST(req) {
         }),
         origin
       );
-      if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+      if (setCookieHeader) {
+        res.headers.set("Set-Cookie", setCookieHeader);
+      }
+
       return res;
     }
 
-    // Step 2: classify message for recipe mode (improved triggers)
+    // Step 2: Classify message for recipe mode
     const recipeTriggers = [
       /^(give me|show me|i want|can i get|how do i make|recipe for|how to make|make|prepare|bake)\b.*recipe?/i,
-      /\b(recipe|ingredients|steps)\b.*\?/i
+      /\b(recipe|ingredients|steps)\b.*\?/i,
     ];
-    const isRecipe = recipeTriggers.some((regex) => regex.test(latestPrompt));
+
+    const isRecipe = recipeTriggers.some((regex) =>
+      regex.test(latestPrompt)
+    );
 
     // Step 3: Recipe Mode
     if (isRecipe) {
-      // Build the message history for context, or just use the latest prompt if not provided
-      const recipeMessages = messages && messages.length
-        ? [
-            {
-              role: "system",
-              content: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant.
-If the user asks for a recipe, respond ONLY with valid JSON that matches the FlavorHUB254 recipe schema:
-{"title":string,"ingredients":string[],"steps":string[]}
-Do not add extra text.`,
-            },
-            ...messages,
-          ]
-        : [
-            {
-              role: "system",
-              content: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant.
-If the user asks for a recipe, respond ONLY with valid JSON that matches the FlavorHUB254 recipe schema:
-{"title":string,"ingredients":string[],"steps":string[]}
-Do not add extra text.`,
-            },
-            { role: "user", content: latestPrompt },
-          ];
+      const response = await openai.responses.create({
+        model: MODEL,
+        instructions: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant.
 
-      const response = await openai.chat.completions.create({
-        model: "gpt-3.5-turbo",
-        messages: recipeMessages,
-        max_tokens: 500,
+If the user asks for a recipe, respond ONLY with valid JSON that matches the FlavorHUB254 recipe schema:
+
+{"title":"string","ingredients":["string"],"steps":["string"]}
+
+Requirements:
+- The title must be a string.
+- Ingredients must be an array of strings.
+- Steps must be an array of strings.
+- Do not use Markdown code fences.
+- Do not add explanations or any text outside the JSON object.`,
+        input: conversationMessages,
+        max_output_tokens: 800,
       });
 
-      let recipeText = response.choices[0].message.content;
+      const recipeText = response.output_text || "";
 
       // Try to extract JSON from the response
       const jsonMatch = recipeText.match(/\{[\s\S]*\}/);
+
       if (!jsonMatch) {
         await logFlavorbotEvent({
           userType,
@@ -264,16 +331,23 @@ Do not add extra text.`,
           blocked: true,
           ip: ip || null,
         });
+
         const res = withCORS(
           NextResponse.json({
             role: "assistant",
-            content: "Oops, I couldn’t generate a proper recipe this time. Please try again.",
+            content:
+              "Oops, I couldn’t generate a proper recipe this time. Please try again.",
           }),
           origin
         );
-        if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+        if (setCookieHeader) {
+          res.headers.set("Set-Cookie", setCookieHeader);
+        }
+
         return res;
       }
+
       const recipeJSON = jsonMatch[0];
 
       // Validate JSON before returning
@@ -286,14 +360,20 @@ Do not add extra text.`,
           blocked: true,
           ip: ip || null,
         });
+
         const res = withCORS(
           NextResponse.json({
             role: "assistant",
-            content: "Oops, I couldn’t generate a proper recipe this time. Please try again.",
+            content:
+              "Oops, I couldn’t generate a proper recipe this time. Please try again.",
           }),
           origin
         );
-        if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+        if (setCookieHeader) {
+          res.headers.set("Set-Cookie", setCookieHeader);
+        }
+
         return res;
       }
 
@@ -305,42 +385,35 @@ Do not add extra text.`,
         blocked: false,
         ip: ip || null,
       });
-      const res = withCORS(NextResponse.json(JSON.parse(recipeJSON)), origin);
-      if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+      const res = withCORS(
+        NextResponse.json(JSON.parse(recipeJSON)),
+        origin
+      );
+
+      if (setCookieHeader) {
+        res.headers.set("Set-Cookie", setCookieHeader);
+      }
+
       return res;
     }
 
-    // Step 4: Food Q&A Mode (improved system prompt)
-    const qaMessages = messages && messages.length
-      ? [
-          {
-            role: "system",
-            content: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant at flavorhub254.com.
-You ONLY answer food-related questions: cooking methods, substitutions, nutrition, cultural food context, ingredients.
-Answer clearly and concisely (2–4 sentences). Be friendly and conversational.
-If the prompt is not food-related, politely refuse and suggest a food-related topic.`,
-          },
-          ...messages,
-        ]
-      : [
-          {
-            role: "system",
-            content: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant at flavorhub254.com.
-You ONLY answer food-related questions: cooking methods, substitutions, nutrition, cultural food context, ingredients.
-Answer clearly and concisely (2–4 sentences). Be friendly and conversational.
-If the prompt is not food-related, politely refuse and suggest a food-related topic.`,
-          },
-          { role: "user", content: latestPrompt },
-        ];
+    // Step 4: Food Q&A Mode
+    const response = await openai.responses.create({
+      model: MODEL,
+      instructions: `You are FlavorBot — FlavorHUB254’s Smart Cooking Assistant at flavorhub254.com.
 
-    const response = await openai.chat.completions.create({
-      model: "gpt-3.5-turbo",
-      messages: qaMessages,
-      max_tokens: 300,
+You ONLY answer food-related questions: cooking methods, substitutions, nutrition, cultural food context, and ingredients.
+
+Answer clearly and concisely in 2–4 sentences. Be friendly and conversational.
+
+If the prompt is not food-related, politely refuse and suggest a food-related topic.`,
+      input: conversationMessages,
+      max_output_tokens: 400,
     });
 
     // Sanitize the AI's response to remove any HTML/JS
-    const clean = sanitizeHtml(response.choices[0].message.content, {
+    const clean = sanitizeHtml(response.output_text || "", {
       allowedTags: [],
       allowedAttributes: {},
     });
@@ -361,15 +434,27 @@ If the prompt is not food-related, politely refuse and suggest a food-related to
       }),
       origin
     );
-    if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+    if (setCookieHeader) {
+      res.headers.set("Set-Cookie", setCookieHeader);
+    }
+
     return res;
   } catch (error) {
     console.error("Flavorbot API error:", error);
+
     const res = withCORS(
-      NextResponse.json({ error: "Internal server error." }, { status: 500 }),
+      NextResponse.json(
+        { error: "Internal server error." },
+        { status: 500 }
+      ),
       origin
     );
-    if (setCookieHeader) res.headers.set("Set-Cookie", setCookieHeader);
+
+    if (setCookieHeader) {
+      res.headers.set("Set-Cookie", setCookieHeader);
+    }
+
     return res;
   }
 }
